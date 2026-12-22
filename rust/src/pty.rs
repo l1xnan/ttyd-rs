@@ -11,6 +11,59 @@ use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
 use crate::config::Config;
 
+fn configure_command(command: &mut CommandBuilder, config: &Config, user: Option<&str>) {
+    if let Some(cwd) = &config.cwd {
+        command.cwd(cwd);
+    }
+    command.env("TERM", &config.terminal_type);
+    if let Some(user) = user.filter(|user| !user.is_empty()) {
+        command.env("TTYD_USER", user);
+    }
+    ensure_home(command);
+}
+
+/// Fill `HOME` when this process was started without one.
+///
+/// systemd and container runtimes often omit `HOME`. The shell then expands
+/// `$HOME/.atuin/...` to `/.atuin/...`. Use the passwd directory of the
+/// current uid (`/root` for uid 0). An explicit value is left unchanged.
+fn ensure_home(command: &mut CommandBuilder) {
+    if command.get_env("HOME").is_some_and(|home| !home.is_empty()) {
+        return;
+    }
+
+    #[cfg(unix)]
+    if let Some(home) = passwd_home() {
+        command.env("HOME", home);
+    }
+
+    // Git Bash and other Unix-like shells on Windows read HOME, while the
+    // process environment usually only has USERPROFILE.
+    #[cfg(windows)]
+    {
+        let profile = command
+            .get_env("USERPROFILE")
+            .filter(|profile| !profile.is_empty())
+            .map(|profile| profile.to_os_string());
+        if let Some(profile) = profile {
+            command.env("HOME", profile);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn passwd_home() -> Option<OsString> {
+    use nix::unistd::{Uid, User};
+
+    let user = User::from_uid(Uid::current()).ok().flatten()?;
+    let dir = user.dir.into_os_string();
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
 /// Queued client input messages. A fast or hostile writable client cannot grow this without bound.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 
@@ -142,13 +195,7 @@ impl PtySession {
         for arg in &argv[1..] {
             command.arg(arg);
         }
-        if let Some(cwd) = &config.cwd {
-            command.cwd(cwd);
-        }
-        command.env("TERM", &config.terminal_type);
-        if let Some(user) = user.filter(|user| !user.is_empty()) {
-            command.env("TTYD_USER", user);
-        }
+        configure_command(&mut command, config, user);
 
         let mut child = pair
             .slave
@@ -343,6 +390,8 @@ impl Drop for PtySession {
 mod tests {
     #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
+    use portable_pty::CommandBuilder;
 
     #[cfg(unix)]
     fn idle_command() -> Vec<OsString> {
@@ -425,5 +474,96 @@ mod tests {
         }
         drop(session);
         assert!(rejected, "bounded input queue did not fill");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configure_command_fills_a_missing_home_and_keeps_an_explicit_one() {
+        let expected = super::passwd_home().expect("passwd home");
+
+        let mut missing = CommandBuilder::new("sh");
+        missing.env_remove("HOME");
+        super::configure_command(&mut missing, &idle_config(), Some("ada"));
+        assert_eq!(missing.get_env("HOME"), Some(expected.as_os_str()));
+        assert_eq!(
+            missing.get_env("TERM").and_then(|value| value.to_str()),
+            Some("xterm-256color")
+        );
+        assert_eq!(
+            missing
+                .get_env("TTYD_USER")
+                .and_then(|value| value.to_str()),
+            Some("ada")
+        );
+
+        let mut empty = CommandBuilder::new("sh");
+        empty.env("HOME", "");
+        super::configure_command(&mut empty, &idle_config(), None);
+        assert_eq!(empty.get_env("HOME"), Some(expected.as_os_str()));
+        assert!(empty.get_env("TTYD_USER").is_none());
+
+        let mut explicit = CommandBuilder::new("sh");
+        explicit.env("HOME", "/tmp/keep-this-home");
+        super::configure_command(&mut explicit, &idle_config(), None);
+        assert_eq!(
+            explicit.get_env("HOME").and_then(|value| value.to_str()),
+            Some("/tmp/keep-this-home")
+        );
+    }
+
+    #[cfg(unix)]
+    fn collect_output(session: &PtySession) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut last = Vec::new();
+        let mut stable_since: Option<std::time::Instant> = None;
+        loop {
+            let (output, _) = session.snapshot();
+            let exited = session.is_exited();
+            if output == last {
+                if exited {
+                    if let Some(since) = stable_since {
+                        if since.elapsed() >= std::time::Duration::from_millis(50) {
+                            return output;
+                        }
+                    } else {
+                        stable_since = Some(std::time::Instant::now());
+                    }
+                }
+            } else {
+                last = output;
+                stable_since = None;
+            }
+            if std::time::Instant::now() > deadline {
+                return last;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_shell_receives_home() {
+        let expected = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .or_else(super::passwd_home)
+            .expect("home");
+
+        let mut config = idle_config();
+        config.command = vec![
+            OsString::from("sh"),
+            OsString::from("-c"),
+            OsString::from(r#"printf '%s' "$HOME""#),
+        ];
+        config.command_string = "sh -c printf".to_owned();
+        let session = PtySession::spawn(&config, &[], 80, 24, None).expect("spawn");
+        let output = collect_output(&session);
+        drop(session);
+
+        let text = String::from_utf8_lossy(&output);
+        assert_eq!(
+            OsString::from(text.trim()),
+            expected,
+            "pty output: {text:?}"
+        );
     }
 }
